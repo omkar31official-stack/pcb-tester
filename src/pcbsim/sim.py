@@ -26,6 +26,14 @@ from . import osciloscopio
 from .board import Ambiente, Periferico
 from .qemu import GpioState, GpioTracker, QemuError, QemuRunner, adc_gpio
 
+# Entradas do MCU pelo circuito: o nível que o pino lê sai da tensão na net, com os limiares
+# do CMOS (VIL/VIH em fração da alimentação do pino) e histerese entre eles. Só conta quando o
+# circuito impõe a tensão (Thévenin abaixo de R_IMPOE): acima disso ganha o pull interno.
+VIL_FRACAO, VIH_FRACAO = 0.25, 0.75
+R_IMPOE_OHM = 100e3
+CIRCUITO_MIN_S = 0.005  # com as saídas a mudar, o circuito resolve-se no máximo a cada 5 ms (virtuais)
+R_FONTE_EXTERNA_OHM = 100.0  # sinal, potenciómetro ou fonte num conector
+R_BOTAO_EXTERNO_OHM = 1.0  # botão externo premido: curto ao nível ativo
 I_VISIVEL_A = 5e-4  # corrente a partir da qual um LED se vê aceso (como em eletrico.apply)
 
 TEXTOS = {
@@ -536,6 +544,10 @@ class Simulacao:
         self._parar = False
         self._circuito_sujo = True  # uma entrada do circuito mudou: resolver no fim do passo
         self._i_circuito: dict[str, float] = {}  # sem MCU: corrente de cada rail pela solução DC
+        self._nivel_circ: dict[int, int] = {}  # GPIO de entrada -> nível que o circuito impõe
+        self._v_circ: dict[int, float] = {}  # GPIO com ADC -> tensão que o circuito põe no pino
+        self._enviados: dict[int, int] | None = None  # últimos níveis mandados ao QEMU
+        self._sem_efeito: set[int] = set()  # GPIO de um botão da placa premido que não chega ao pino (pista em falta)
 
     def _criar_runner(self, familia: str):
         if self.ambiente.mcu is None:  # placa sem MCU: só o circuito, com o relógio do pcbsim
@@ -567,6 +579,8 @@ class Simulacao:
         if self.ambiente.alimentacao:
             return
         self.osc.registar(osciloscopio.gpio(gpio), level if state.is_output(gpio) else None, self.tempo())
+        if state.is_output(gpio):
+            self._circuito_sujo = True  # uma saída mudou: as entradas que dela dependem também
         for m in self.models:
             if m.p.gpio == gpio and m.update(state):
                 self._emit("periferico", m.card())
@@ -577,7 +591,8 @@ class Simulacao:
             # Na placa real o MCU não arrancava: não há firmware a correr.
             self._emit("sistema", {"estado": "sem alimentação", "motivo": self.ambiente.alimentacao})
             return
-        self.runner.niveis_iniciais = self._niveis()
+        self.passo_circuito()  # o que o circuito impõe às entradas já no arranque
+        self.runner.niveis_iniciais = self._enviados = self._niveis()
         for g, n in self.runner.niveis_iniciais.items():
             self.osc.registar(osciloscopio.gpio(g), n, 0.0)
         self.runner.adc_inicial = self._tensoes()
@@ -630,6 +645,7 @@ class Simulacao:
         passo = r.passo_s or 0.001
         prox_can = prox_ecra = 0.0
         t_energia = 0.0
+        t_circuito = -1.0
         versao_ecra = -1
         inicio_real = time.monotonic()
         while not self._parar and r.running():
@@ -664,7 +680,10 @@ class Simulacao:
                         self.passo_energia(agora - t_energia)
                     t_energia = agora
                     self._circuito_sujo = True
-                if self._circuito_sujo:
+                # Saídas a mudar: o circuito resolve-se no máximo a cada CIRCUITO_MIN_S (cada
+                # solução DC custa milissegundos); uma entrada mudada (_entrada) resolve-se já.
+                if self._circuito_sujo and agora - t_circuito >= CIRCUITO_MIN_S - 1e-9:
+                    t_circuito = agora
                     self.passo_circuito()
             except Exception:  # noqa: BLE001 — o QEMU a fechar; um modelo não pode parar a simulação
                 if not r.running():
@@ -708,7 +727,12 @@ class Simulacao:
         tm.start()
 
     def _niveis(self) -> dict[int, int]:
-        return {m.p.gpio: m.nivel() for m in self.models if isinstance(m, InputModel) and m.p.gpio >= 0 and not m.analogico}
+        """Nível em cada GPIO de entrada: o que o circuito impõe (`passo_circuito`) e, onde
+        ele não decide (net solta ou só com peças de alta impedância), o do cartão."""
+        out = {m.p.gpio: m.nivel() for m in self.models if isinstance(m, InputModel) and m.p.gpio >= 0 and not m.analogico
+               and m.p.gpio not in self._sem_efeito}
+        out.update(self._nivel_circ)
+        return out
 
     def _tensoes(self) -> dict[int, float]:
         """Tensão no pino do MCU: a do conector vezes o divisor da placa, se houver
@@ -717,6 +741,7 @@ class Simulacao:
         for m in self.models:
             if isinstance(m, InputModel) and m.p.gpio >= 0 and m.analogico:
                 out[m.p.gpio] = min(m.tensao * float(m.p.detalhes.get("divisor", 1.0)), 3.6)
+        out.update({g: v for g, v in self._v_circ.items() if g in out})  # a tensão que o circuito dá no pino
         return out
 
     def _amc(self) -> dict:
@@ -853,7 +878,73 @@ class Simulacao:
         if self.ambiente.alimentacao or (est is not None and est.brownout and not tensoes):
             tensoes = {n: 0.0 for n in placa.rails}
         niveis = {} if self._brownout else self.niveis_todos()
-        return placa.resolver(niveis, tensoes, est, self.fechados())
+        return placa.resolver(niveis, tensoes, est, self.fechados(), self.externas())
+
+    def externas(self) -> dict[str, tuple[float, float]]:
+        """O que os conectores impõem ao circuito: net -> (V, resistência da fonte)."""
+        placa = getattr(self.ambiente, "dc", None)
+        if placa is None:
+            return {}
+        vdd = placa.drive.get("v", 3.3)
+        out: dict[str, tuple[float, float]] = {}
+        for m in self.models:
+            if not isinstance(m, InputModel) or m.p.local != "externo" or not m.p.conector or "." not in m.p.conector:
+                continue
+            ref, num = m.p.conector.split(".", 1)
+            pino = placa.nl.components.get(ref).pins.get(num) if ref in placa.nl.components else None
+            if pino is None or not pino.net:
+                continue
+            if m.analogico:
+                out[pino.net] = (m.tensao, R_FONTE_EXTERNA_OHM)
+            elif m.p.tipo == "entrada":
+                out[pino.net] = (vdd if m.ativo else 0.0, R_FONTE_EXTERNA_OHM)
+            elif m.ativo:  # botão/interruptor externo fechado: puxa ao nível ativo
+                out[pino.net] = (vdd if m.p.ativo == "alto" else 0.0, R_BOTAO_EXTERNO_OHM)
+        return out
+
+    def _enviar_niveis(self) -> None:
+        """Manda ao QEMU os níveis das entradas, só se mudaram desde a última vez."""
+        n = self._niveis()
+        if n != self._enviados:
+            self._enviados = n
+            self.runner.set_inputs(n)
+
+    def _entradas_do_circuito(self, sol) -> tuple[bool, bool]:
+        """Nível lógico e tensão do ADC de cada GPIO de entrada pela solução DC.
+        Devolve (os níveis mudaram, as tensões mudaram)."""
+        placa = self.ambiente.dc
+        st = self.runner.tracker.state
+        vdd = placa.drive.get("v", 3.3)
+        analogicos = {m.p.gpio for m in self.models if isinstance(m, InputModel) and m.analogico and m.p.gpio >= 0}
+        niveis, tensoes = {}, {}
+        for g, net in placa.gpio_net.items():
+            if st.is_output(g):
+                continue
+            v, r = sol.tensao(net), sol.rth.get(net, float("inf"))
+            if v is None or r > R_IMPOE_OHM:
+                continue
+            if g in analogicos:
+                tensoes[g] = round(min(max(v, 0.0), vdd + 0.3), 4)
+                continue
+            antes = self._nivel_circ.get(g)
+            if v >= VIH_FRACAO * vdd:
+                niveis[g] = 1
+            elif v <= VIL_FRACAO * vdd:
+                niveis[g] = 0
+            elif antes is not None:  # entre os limiares: fica como estava (histerese)
+                niveis[g] = antes
+        # Botão da placa premido sem efeito no pino (o cobre não o liga): o cartão não manda.
+        sem_efeito = {m.p.gpio for m in self.models
+                      if isinstance(m, InputModel) and m.p.local == "placa" and m.p.gpio >= 0 and m.ativo
+                      and m.p.ref in placa.interruptores and m.p.gpio in placa.gpio_net and m.p.gpio not in niveis}
+        mudou_n = niveis != self._nivel_circ or sem_efeito != self._sem_efeito
+        self._sem_efeito = sem_efeito
+        mudou_v = set(tensoes) != set(self._v_circ) or any(abs(tensoes[g] - self._v_circ[g]) > 1e-3 for g in tensoes)
+        for g, n in niveis.items():
+            if self._nivel_circ.get(g) != n:
+                self.osc.registar(osciloscopio.gpio(g), n, self.tempo())
+        self._nivel_circ, self._v_circ = niveis, tensoes
+        return mudou_n, mudou_v
 
     def fechados(self) -> dict[str, bool]:
         """Botões e interruptores da placa: premido/ligado (são interruptores do circuito)."""
@@ -863,7 +954,9 @@ class Simulacao:
     def passo_circuito(self) -> None:
         """Resolve a placa e põe nos LEDs e relés do circuito (`ativo = "circuito"`) o que ela dá."""
         self._circuito_sujo = False
-        if not any(isinstance(m, OutputModel) and m.p.ativo == "circuito" for m in self.models):
+        placa = getattr(self.ambiente, "dc", None)
+        com_mcu = self.ambiente.mcu is not None and placa is not None and bool(placa.gpio_net)
+        if not com_mcu and not any(isinstance(m, OutputModel) and m.p.ativo == "circuito" for m in self.models):
             return
         try:
             sol = self.solucao_dc()
@@ -874,6 +967,13 @@ class Simulacao:
         for m in self.models:
             if isinstance(m, OutputModel) and m.circuito(sol):
                 self._emit("periferico", m.card())
+        if com_mcu and not self.ambiente.alimentacao:
+            mudou_n, mudou_v = self._entradas_do_circuito(sol)
+            if self.runner.running():
+                if mudou_n:
+                    self._enviar_niveis()
+                if mudou_v:
+                    self.runner.set_adc(self._tensoes())
         if self.ambiente.mcu is None and sol.i_rails != self._i_circuito:
             self._i_circuito = dict(sol.i_rails)
             try:  # a fonte mostra logo a corrente nova (e as baterias gastam por ela)
@@ -931,6 +1031,7 @@ class Simulacao:
             agora = time.monotonic()
             try:
                 self.passo_energia(agora - antes)
+                self.passo_circuito()
             except Exception:  # noqa: BLE001 — a energia é informativa: nunca para a simulação
                 pass
             antes = agora
@@ -1079,10 +1180,12 @@ class Simulacao:
                                 self.runner.hold_reset()
                             else:  # ao largar o botão, o chip volta a arrancar
                                 self.runner.reset()
-                        elif m.analogico:
-                            self.runner.set_adc(self._tensoes())
                         else:
-                            self.runner.set_inputs(self._niveis())
+                            self.passo_circuito()  # o circuito já com a entrada nova (botão da placa, pull-up...)
+                            if m.analogico:
+                                self.runner.set_adc(self._tensoes())
+                            else:
+                                self._enviar_niveis()
                     if m.p.gpio >= 0 and not m.analogico:
                         self.osc.registar(osciloscopio.gpio(m.p.gpio), m.nivel(), self.tempo())
                     self._emit("periferico", m.card())

@@ -34,6 +34,8 @@ from .eletrico import (
     Source,
     _Ctx,
     _elements,
+    GMIN,
+    _gauss,
     _gpio_drive,
     correntes_rails,
     solve,
@@ -63,6 +65,7 @@ class Solucao:
     convergiu: bool = True
     reles: dict[str, bool] = field(default_factory=dict)  # relé -> fechado (COM–NO)
     i_rails: dict[str, float] = field(default_factory=dict)  # corrente que cada rail dá às peças simuladas (A)
+    rth: dict[str, float] = field(default_factory=dict)  # net de GPIO -> resistência de Thévenin vista do pino (Ω)
 
     def tensao(self, net: str) -> float | None:
         return self.nets.get(net)
@@ -84,6 +87,28 @@ class Solucao:
             "convergiu": self.convergiu,
             "reles": dict(sorted(self.reles.items())),
         }
+
+
+def _rth(elementos, nos: list[str], fixos: dict[str, float], ctx: _Ctx, alvos: list[str]) -> dict[str, float]:
+    """Resistência de Thévenin (Ω) vista de cada net de `alvos`, no ponto de funcionamento
+    resolvido: a inversa da condutância incremental (jacobiano do Newton-Raphson). Uma net
+    só ligada a um LED apagado vê megaohms; uma com pull-up de 10 kΩ, 10 kΩ."""
+    idx = {n: i for i, n in enumerate(nos)}
+    c = _Ctx(idx, fixos, [ctx.v(n) for n in nos])
+    n = len(nos)
+    F = [0.0] * n
+    J = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        J[i][i] += GMIN
+    for el in elementos:
+        el.stamp(c, F, J)
+    out = {}
+    for a in alvos:
+        e = [0.0] * n
+        e[idx[a]] = 1.0
+        x = _gauss([linha[:] for linha in J], e)
+        out[a] = abs(x[idx[a]]) if x is not None else float("inf")
+    return out
 
 
 @dataclass
@@ -223,24 +248,27 @@ class PlacaDC:
         return el.r if el is not None else 0.0
 
     def resolver(self, niveis: dict[int, str | int] | None = None, tensoes: dict[str, float] | None = None,
-                 energia=None, fechados: dict[str, bool] | None = None) -> Solucao:
+                 energia=None, fechados: dict[str, bool] | None = None,
+                 externas: dict[str, tuple[float, float]] | None = None) -> Solucao:
         """`niveis`: GPIO -> "0", "1" ou "z" (o que faltar fica solto).
         `tensoes`: tensões dos rails neste instante (energia.Estado.tensoes); as que
         faltarem ficam as nominais. `energia`: o energia.Estado, para as correntes dos
         reguladores, fusíveis e do MCU. `fechados`: botão/interruptor -> premido/ligado.
+        `externas`: o que está ligado aos conectores e impõe tensão (sinal, potenciómetro,
+        botão externo premido): net -> (V, resistência da fonte em Ω).
 
         Os relés guardam o estado entre chamadas (histerese); quando um muda, a placa
         volta a resolver-se com os contactos novos."""
         with self._lock:
-            sol = self._resolver(niveis, tensoes, energia, fechados or {})
+            sol = self._resolver(niveis, tensoes, energia, fechados or {}, externas or {})
             for _ in range(MAX_ITER_RELES):
                 if not self._bobinas(sol.componentes):
                     break
-                sol = self._resolver(niveis, tensoes, energia, fechados or {})
+                sol = self._resolver(niveis, tensoes, energia, fechados or {}, externas or {})
             sol.reles = dict(self.reles)
             return sol
 
-    def _resolver(self, niveis, tensoes, energia, fechados: dict[str, bool]) -> Solucao:
+    def _resolver(self, niveis, tensoes, energia, fechados: dict[str, bool], externas: dict) -> Solucao:
         niveis = {g: str(v) for g, v in (niveis or {}).items()}
         fixos = dict(self.rails)
         if tensoes:
@@ -254,14 +282,21 @@ class PlacaDC:
         ok_total = True
         ctxs: list[_Ctx] = []
         contactos = self._fechados(fechados)
-        for ilha in self._ilhas(fixos, fontes, contactos):
+        de_fora = [Source(f"EXT:{net}", net, v, max(r, 1e-3)) for net, (v, r) in sorted(externas.items()) if net not in fixos]
+        gpio_nets = set(self.gpio_net.values())
+        rth: dict[str, float] = {}
+        for ilha in self._ilhas(fixos, fontes, contactos + de_fora):
             tem_ancora = any(isinstance(el, Source) for el in ilha.elementos) or any(
                 n in fixos for el in ilha.elementos for n in _nets_de(el))
-            ctx, ok = solve(ilha.elementos, sorted(ilha.nos), fixos, {n: self._palpite.get(n, 0.0) for n in ilha.nos})
+            nos = sorted(ilha.nos)
+            ctx, ok = solve(ilha.elementos, nos, fixos, {n: self._palpite.get(n, 0.0) for n in ilha.nos})
             ctxs.append(ctx)
             ok_total &= ok
             for n in ilha.nos:
                 nets[n] = ctx.v(n) if tem_ancora else None
+            alvos = [n for n in nos if n in gpio_nets]
+            if alvos and tem_ancora:
+                rth.update(_rth(ilha.elementos, nos, fixos, ctx, alvos))
         # Nets que só ligam a peças que não se simulam (condensadores, CIs, pinos de entrada).
         for comp in self.nl.components.values():
             for p in comp.pins.values():
@@ -269,6 +304,7 @@ class PlacaDC:
                     nets[p.net] = fixos.get(p.net)
         for n, v in fixos.items():
             nets[n] = v
+        rth.update({n: 0.0 for n in gpio_nets if n in fixos})
         self._palpite.update({n: v for n, v in nets.items() if v is not None})
         ctx_global = _Ctx({}, {**{n: (v or 0.0) for n, v in nets.items()}}, [])
         comps = self._componentes(nets, ctx_global, fontes, energia)
@@ -283,7 +319,7 @@ class PlacaDC:
                 d.update(i_a=i, p_w=i * i * el.r)
         todos = [el for els in self.elementos.values() for el in els] + contactos
         i_rails = {n: i for n, i in correntes_rails(todos, ctx_global).items() if n in fixos}
-        return Solucao(nets, comps, fixos, ok_total, i_rails=i_rails)
+        return Solucao(nets, comps, fixos, ok_total, i_rails=i_rails, rth=rth)
 
     def _componentes(self, nets, c: _Ctx, fontes: list[Source], energia) -> dict[str, dict]:
         out: dict[str, dict] = {}
