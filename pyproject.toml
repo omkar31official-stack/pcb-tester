@@ -37,7 +37,7 @@ pcbsim = "pcbsim.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-pcbsim = ["ui/*.html", "ui/*.js", "ui/*.css", "ui/*.svg", "ui/orca/*", "ui/orca/img/*", "ui/orca/icones/*", "ui/icones/*.svg", "ui/icones/*.md", "ui/vendor/*", "biblioteca/*.toml", "biblioteca/*.md", "biblioteca/perifericos/*.toml", "biblioteca/perifericos/*.md", "biblioteca/termicos/*.toml", "biblioteca/termicos/*.md", "qemu_patches/*.patch"]
+pcbsim = ["ui/*.html", "ui/*.js", "ui/*.css", "ui/*.svg", "ui/orca/*", "ui/orca/img/*", "ui/orca/icones/*", "ui/icones/*.svg", "ui/icones/*.md", "ui/vendor/*", "biblioteca/*.toml", "biblioteca/*.md", "biblioteca/perifericos/*.toml", "biblioteca/perifericos/*.md", "biblioteca/termicos/*.toml", "biblioteca/termicos/*.md", "qemu_patches/*.patch", "ponte/*.c"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

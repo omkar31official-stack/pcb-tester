@@ -60,6 +60,11 @@ echo "== pcbsim e dependências"
 "$PY" -m pip install -q --no-warn-script-location --upgrade pip
 "$PY" -m pip install -q --no-warn-script-location "$REPO[firmware]"
 "$PY" -m compileall -q -j 0 "$R/python/lib" >/dev/null || true
+# Ponte em C da co-simulação com o ngspice (src/pcbsim/ponte/): já compilada dentro da app,
+# para não precisar de compilador no Mac de quem a usa.
+PONTE_DIR="$(echo "$R"/python/lib/python3*/site-packages/pcbsim/ponte)"
+clang -O2 -shared -fPIC -pthread -mmacosx-version-min=12.0 "$PONTE_DIR/ponte_spice.c" -o "$PONTE_DIR/_ponte_spice.dylib"
+codesign --force -s - "$PONTE_DIR/_ponte_spice.dylib"
 
 echo "== executável"
 LIBPY="$(ls "$R"/python/lib/libpython3*.dylib | head -1)"

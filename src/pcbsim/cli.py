@@ -187,6 +187,12 @@ def cmd_verificar(args) -> int:
         sp = spice.Ngspice.carregar()
         cm = f", {len(sp.codemodels)} modelos XSPICE" if sp.codemodels else ""
         print(f"ngspice: {sp.caminho} ({sp.versao or 'versão desconhecida'}{cm})")
+        from . import ponte
+
+        if sp.ponte is not None:
+            print(f"ponte em C do ngspice: {sp.ponte._name}")
+        else:  # a co-simulação corre na mesma, em Python (mais devagar)
+            print(f"ponte em C do ngspice: não ({ponte.erro}); o osciloscópio analógico fica mais lento")
     except spice.ErroSpice as e:  # ainda não é preciso para simular: só para o osciloscópio analógico
         print(f"ngspice: {e}")
     from . import renode

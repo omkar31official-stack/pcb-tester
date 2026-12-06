@@ -31,11 +31,17 @@ Uso:
     cs.amostras["/SAIDA"]          # [(t, V), ...] desde a última leitura (ler_amostras)
     cs.parar()
 
+Com a ponte em C (`ponte/`, por omissão quando há compilador), as chamadas da
+libngspice em cada ponto ficam em C e o fio do ngspice não entra no Python; sem ela
+(`usar_ponte=False` ou `PCBSIM_PONTE=0`) faz-se o mesmo nos métodos `_fonte`, `_sinc` e
+`_ponto` daqui. As regras do passo são as mesmas nos dois (o teste compara-os).
+
 Não chama a IA.
 """
 
 from __future__ import annotations
 
+import ctypes
 import threading
 from collections import deque
 
@@ -49,8 +55,12 @@ MAX_AMOSTRAS = 400_000  # por sonda, até se lerem
 
 
 class CoSim:
-    def __init__(self, ns: NetlistSpice, sondas=(), passo_max_s: float = PASSO_MAX_S, sp: Ngspice | None = None):
+    def __init__(self, ns: NetlistSpice, sondas=(), passo_max_s: float = PASSO_MAX_S, sp: Ngspice | None = None,
+                 usar_ponte: bool = True):
         self.ns = ns
+        self.usar_ponte = usar_ponte
+        self._p = None  # a ponte em C, depois do iniciar (None = em Python)
+        self._k_sonda: dict[str, int] = {}  # net -> índice da sonda na ponte
         self.passo_max_s = passo_max_s
         self.sp = sp
         self.sondas: list[str] = []  # nets da placa
@@ -59,8 +69,8 @@ class CoSim:
             self.sondar(net)
         self.valores: dict[str, float] = {}  # fonte external (minúsculas) -> valor
         self._nome_fonte: dict[int, str] = {}  # endereço do nome no ngspice -> nome (spice.Ngspice._fonte)
-        self.ultimo: dict[str, float] = {}  # net -> última tensão
-        self.t = 0.0  # tempo do último ponto calculado (s)
+        self._ultimo: dict[str, float] = {}  # net -> última tensão
+        self._t = 0.0  # tempo do último ponto calculado (s)
         self.erro: str | None = None
         self._amostras: dict[str, deque] = {}
         self._indices: dict[int, str] | None = None  # posição no vetor do ngspice -> net
@@ -81,12 +91,16 @@ class CoSim:
         self._no_de[net] = no
         self.sondas.append(net)
         self._indices = None  # refazer o mapa na próxima chamada
+        if self._p is not None:
+            self._k_sonda[net] = self._p.ponte_sonda(no.encode())
 
     def fonte(self, nome: str, valor: float) -> None:
         nome, valor = nome.lower(), float(valor)
         if self.valores.get(nome) != valor:
             self._fino_ate = max(self._fino_ate, self._limite + JANELA_FINA_S)
         self.valores[nome] = valor
+        if self._p is not None:
+            self._p.ponte_fonte(nome.encode(), valor)
 
     def pino(self, gpio: int, nivel: str | int | None, v_io: float = 3.3) -> None:
         """Nível de um GPIO: "0"/"1" (saída) ou "z"/None (entrada: o pino solta-se)."""
@@ -137,8 +151,16 @@ class CoSim:
             self._limite = 0.0
             self._chegou.clear()
             self._a_correr = True
+            if self.usar_ponte and sp.ponte is not None:
+                p = sp.ponte
+                p.ponte_iniciar(self.passo_max_s, JANELA_FINA_S, DESLIGADO_V, MAX_AMOSTRAS)
+                self._p = p
+                for nome, v in self.valores.items():
+                    p.ponte_fonte(nome.encode(), v)
+                for net in self.sondas:
+                    self._k_sonda[net] = p.ponte_sonda(self._no_de[net].encode())
             sp._cmd("bg_run")
-            if not self._chegou.wait(timeout):
+            if not self._esperar_chegada(timeout):
                 raise ErroSpice("o ngspice não calculou o ponto de funcionamento a tempo")
             if self.erro:
                 raise ErroSpice(self.erro)
@@ -156,6 +178,10 @@ class CoSim:
         Até `esperar()` voltar não se mexe nas fontes nem nas sondas."""
         if not self._a_correr:
             return False
+        if self._p is not None:
+            self._limite = max(t1, self._limite)
+            self._p.ponte_lancar(t1)
+            return True
         self._chegou.clear()
         with self._cond:
             self._limite = max(t1, self._limite)
@@ -166,16 +192,23 @@ class CoSim:
         """Espera que o ngspice chegue ao fim do passo lançado. False se parou."""
         if not self._a_correr:
             return False
-        if not self._chegou.wait(timeout):
+        if not self._esperar_chegada(timeout):
             self.erro = "o ngspice não chegou ao fim do passo a tempo"
             return False
         return self._a_correr
+
+    def _esperar_chegada(self, timeout: float) -> bool:
+        if self._p is not None:
+            return bool(self._p.ponte_esperar(timeout))  # sem o GIL (ctypes solta-o)
+        return self._chegou.wait(timeout)
 
     def parar(self) -> None:
         sp = self.sp
         self._parar = True
         with self._cond:
             self._cond.notify_all()
+        if self._p is not None:
+            self._p.ponte_parar()
         if sp is None or sp.cosim is not self:
             return
         try:
@@ -185,15 +218,51 @@ class CoSim:
             sp._cmd("destroy all")
             sp._cmd("remcirc")
         finally:
+            if self._p is not None:
+                self._p.ponte_desativar()
+                self._ler_ponte()  # o que ficou por ler continua disponível
+                self._t = self._p.ponte_tempo()
+                self._p = None
             self._a_correr = False
             sp.cosim = None
 
     # --- leitura ----------------------------------------------------------------------
+    @property
+    def t(self) -> float:
+        """Tempo do último ponto calculado (s)."""
+        return self._p.ponte_tempo() if self._p is not None else self._t
+
+    @property
+    def ultimo(self) -> dict[str, float]:
+        """net -> última tensão calculada."""
+        if self._p is not None:
+            v = ctypes.c_double()
+            for net, k in self._k_sonda.items():
+                if self._p.ponte_ultimo(k, ctypes.byref(v)):
+                    self._ultimo[net] = v.value
+        return self._ultimo
+
     def tensao(self, net: str) -> float | None:
         return self.ultimo.get(net)
 
+    def _ler_ponte(self) -> None:
+        """Passa as amostras da ponte para os deque daqui."""
+        p = self._p
+        for net, k in self._k_sonda.items():
+            n = p.ponte_n_amostras(k)
+            if n <= 0:
+                continue
+            ts, vs = (ctypes.c_double * n)(), (ctypes.c_double * n)()
+            n = p.ponte_ler(k, ts, vs, n)
+            d = self._amostras.get(net)
+            if d is None:
+                d = self._amostras[net] = deque(maxlen=MAX_AMOSTRAS)
+            d.extend(zip(ts[:n], vs[:n]))
+
     def ler_amostras(self) -> dict[str, list[tuple[float, float]]]:
         """As amostras de cada sonda desde a última leitura (e esquece-as)."""
+        if self._p is not None:
+            self._ler_ponte()
         with self._cond:
             out = {net: list(d) for net, d in self._amostras.items() if d}
             for d in self._amostras.values():
@@ -231,11 +300,11 @@ class CoSim:
         if self._i_tempo < 0:
             return
         t = v.vecsa[self._i_tempo].contents.creal
-        self.t = t
+        self._t = t
         with self._cond:
             for k, net in self._indices.items():
                 x = v.vecsa[k].contents.creal
-                self.ultimo[net] = x
+                self._ultimo[net] = x
                 d = self._amostras.get(net)
                 if d is None:
                     d = self._amostras[net] = deque(maxlen=MAX_AMOSTRAS)
@@ -248,3 +317,5 @@ class CoSim:
             self.erro = "o ngspice parou a simulação:\n" + erros
         self._a_correr = False
         self._chegou.set()
+        if self._p is not None:
+            self._p.ponte_fim()

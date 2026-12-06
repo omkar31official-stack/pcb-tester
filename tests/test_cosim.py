@@ -283,3 +283,38 @@ def test_paralelo_desligado_por_omissao():
     _, amb = _amb_pot(EX / "blink" / "blink.pcb_sim")
     sim = Simulacao(amb, Path("/nao/existe.bin"), qemu="/bin/true")
     assert sim.cosim_paralelo is False
+
+
+def _cenario_rc(usar_ponte):
+    from pcbsim.cosim import CoSim
+
+    cs = CoSim(_rc(), ["/A", "/C"], usar_ponte=usar_ponte)
+    try:
+        cs.pino(2, "0")
+        cs.iniciar()
+        assert (cs._p is not None) == usar_ponte
+        pts, ultimos = {"/A": [], "/C": []}, []
+        for k in range(1, 15):
+            if k in (2, 6, 7, 11):
+                cs.pino(2, "1" if k in (2, 7) else "0", 3.3)
+            if k == 9:
+                cs.pino(2, "z")
+            assert cs.avancar(k * 1e-3)
+            for net, lista in cs.ler_amostras().items():
+                pts[net] += lista
+            ultimos.append((cs.t, dict(cs.ultimo)))
+        return pts, ultimos
+    finally:
+        cs.parar()
+
+
+@sem_ngspice
+def test_ponte_em_c_da_o_mesmo():
+    """A ponte em C (ponte/ponte_spice.c) faz o mesmo que o Python: os mesmos pontos, nos
+    mesmos tempos, com os mesmos valores."""
+    if spice.Ngspice.carregar().ponte is None:
+        pytest.skip("sem a ponte em C (sem compilador?)")
+    python = _cenario_rc(False)
+    c = _cenario_rc(True)
+    assert len(c[0]["/C"]) > 100
+    assert c == python

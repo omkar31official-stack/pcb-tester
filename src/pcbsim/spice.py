@@ -173,11 +173,24 @@ class Ngspice:
             _GetVSRCData(self._fonte),
             _GetSyncData(self._sinc),
         )
-        if L.ngSpice_Init(self._cb[0], self._cb[1], self._cb[2], self._cb[3], self._cb[4], self._cb[5], None) != 0:
+        # Ponte em C (ponte/): o ngspice chama as funções dela, que tratam a co-simulação sem
+        # entrar no Python e passam o resto (o `correr`, a co-simulação em Python) para cá.
+        from . import ponte as _ponte
+
+        self.ponte = _ponte.carregar()
+        dados, fonte, sinc = self._cb[3], self._cb[6], self._cb[7]
+        if self.ponte is not None:
+            end = lambda f: ctypes.cast(f, ctypes.c_void_p).value
+            self.ponte.ponte_definir_py(end(dados), end(fonte), end(sinc))
+            dados = _SendData(end(self.ponte.ponte_send_data))
+            fonte = _GetVSRCData(end(self.ponte.ponte_get_vsrc))
+            sinc = _GetSyncData(end(self.ponte.ponte_get_sync))
+            self._cb_ponte = (dados, fonte, sinc)
+        if L.ngSpice_Init(self._cb[0], self._cb[1], self._cb[2], dados, self._cb[4], self._cb[5], None) != 0:
             raise ErroSpice("ngSpice_Init falhou")
         L.ngSpice_Init_Sync.argtypes = [_GetVSRCData, ctypes.c_void_p, _GetSyncData, ctypes.POINTER(ctypes.c_int), ctypes.c_void_p]
         self._ident = ctypes.c_int(0)
-        L.ngSpice_Init_Sync(self._cb[6], None, self._cb[7], ctypes.byref(self._ident), None)
+        L.ngSpice_Init_Sync(fonte, None, sinc, ctypes.byref(self._ident), None)
         self.versao = self._versao()
         cm = pasta_codemodels(caminho)
         self.codemodels = []
