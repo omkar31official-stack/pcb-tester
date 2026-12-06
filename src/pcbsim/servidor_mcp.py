@@ -470,7 +470,7 @@ def t_guardar_ficha(a: dict) -> str:
     """Guarda uma ficha [[peca]] ou [[termico]] na biblioteca do utilizador ou do projeto."""
     from datetime import date
 
-    from . import biblioteca, espaco, termica
+    from . import biblioteca, termica
 
     tipo = a.get("tipo")
     if tipo not in ("peca", "termico"):
@@ -504,10 +504,7 @@ def t_guardar_ficha(a: dict) -> str:
         if not (cfg.caminho and cfg.caminho.exists()):
             raise ErroFerramenta("a biblioteca do projeto fica ao lado do .pcb_sim, e este projeto ainda não o tem (criar_pcb_sim)")
         base = cfg.pasta / (biblioteca.PROJECT_DIR if tipo == "peca" else termica.PASTA_PROJETO)
-        for o in (sch.parent, cfg.firmware_path):  # a pasta do KiCad e a do firmware só se leem
-            if o is not None and espaco._dentro(base, Path(o)):
-                raise ErroFerramenta(f"não escrevo em {base}: fica dentro de {o}, a pasta do KiCad ou do firmware, que o "
-                                     "pcbsim só lê. Guarda a ficha na biblioteca do utilizador (biblioteca = \"utilizador\").")
+        _fora_das_origens(base, sch.parent, cfg.firmware_path)  # a pasta do KiCad e a do firmware só se leem
     else:
         base = biblioteca.dir_utilizador() if tipo == "peca" else termica.dir_utilizador()
     destino = base / f"{f.id}.toml"
