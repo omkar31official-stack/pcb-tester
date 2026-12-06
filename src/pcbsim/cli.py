@@ -805,6 +805,7 @@ def _correr(sim, args, amb) -> int:
     if args.acelerar_bateria and getattr(amb, "energia", None) is not None:
         amb.energia.acelerar = args.acelerar_bateria
     agendar_entradas(sim, args.entrada, args.duracao)
+    sim.perfil_python = bool(getattr(args, "perfil_python", False))
     sim.start()
     avisos_do_arranque(sim, args.tempo_real)
     t_real0 = time.monotonic()
@@ -825,7 +826,7 @@ def _correr(sim, args, amb) -> int:
         sim.stop()
     if t_sim > 0 and t_real > 0:  # quanto tempo real custou cada segundo simulado
         print(f"Ritmo: {t_sim:.2f} s simulados em {t_real:.2f} s reais = {t_real / t_sim:.2f} s reais por s simulado".replace(".", ","))
-    if getattr(args, "perfil", False):
+    if getattr(args, "perfil", False) or getattr(args, "perfil_python", False):
         mostrar_perfil(sim, t_real)
     if pontas and getattr(sim, "_cosim_erro", ""):
         print(f"Osciloscópio analógico: {sim._cosim_erro}", file=sys.stderr)
@@ -893,6 +894,15 @@ def mostrar_perfil(sim, t_real: float) -> None:
         f"  fora do ciclo              {us(max(t_real - pf['qemu'] - pf['modelos'] - pf['cosim'], 0.0))}",
     ]
     print("\n".join(linhas))
+    if getattr(sim, "perfil_stats", None) is not None:
+        import io
+        import pstats
+
+        out = io.StringIO()
+        st = pstats.Stats(sim.perfil_stats, stream=out)
+        st.sort_stats("tottime").print_stats(25)
+        print("Funções do ciclo com mais tempo próprio (cProfile; os tempos ficam maiores com ele):")
+        print("\n".join(x for x in out.getvalue().splitlines() if x.strip()))
 
 
 def _manter_pontas(sim, pontas: list[str]) -> None:
@@ -1177,6 +1187,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--deterministico", action="store_true", help="com -icount: o mesmo resultado em todas as corridas (mais lento)")
     s.add_argument("--ponta", action="append", metavar="NET", help="com --sem-interface: calcula esta net no ngspice durante a simulação, como uma ponta V: do osciloscópio (pode repetir-se); mostra o ritmo no fim")
     s.add_argument("--perfil", action="store_true", help="com --sem-interface: mostra no fim onde foi o tempo real de cada passo do relógio (QEMU, modelos, ngspice)")
+    s.add_argument("--perfil-python", action="store_true", help="como --perfil, e corre o ciclo com o cProfile (mostra as funções com mais tempo)")
     s.add_argument("--spice-paralelo", action="store_true", help="o ngspice do osciloscópio calcula enquanto o QEMU corre (mais rápido; as tensões do circuito chegam ao firmware um passo mais tarde)")
     s.set_defaults(fn=cmd_simular)
 

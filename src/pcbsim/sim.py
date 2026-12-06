@@ -566,6 +566,8 @@ class Simulacao:
         # Tempo real (s) gasto em cada parte do ciclo por passos (`pcbsim simular --perfil`).
         self.perfil = {"qemu": 0.0, "modelos": 0.0, "cosim": 0.0, "passos": 0}
         self._cache_tracao: dict | None = None
+        self.perfil_python = False  # `--perfil-python`: o ciclo corre com o cProfile
+        self.perfil_stats = None  # cProfile.Profile do ciclo, no fim
 
     def _criar_runner(self, familia: str):
         if self.ambiente.mcu is None:  # placa sem MCU: só o circuito, com o relógio do pcbsim
@@ -667,14 +669,27 @@ class Simulacao:
         e entram as mudanças das entradas. Tudo no tempo virtual do QEMU."""
         r = self.runner
         passo = r.passo_s or 0.001
-        prox_can = prox_ecra = 0.0
-        t_energia = 0.0
-        t_circuito = -1.0
-        versao_ecra = -1
         inicio_real = time.monotonic()
         pf = self.perfil
         tem_tracao = any(isinstance(m, (TracaoModel, AdcIsoladoModel)) for m in self.models)
         tem_can = any(isinstance(m, CanModel) for m in self.models)
+        prof = None
+        if self.perfil_python:
+            import cProfile
+
+            prof = self.perfil_stats = cProfile.Profile()
+            prof.enable()
+        try:
+            self._ciclo_passos(r, passo, pf, tem_tracao, tem_can, inicio_real)
+        finally:
+            if prof is not None:
+                prof.disable()
+
+    def _ciclo_passos(self, r, passo, pf, tem_tracao, tem_can, inicio_real) -> None:
+        prox_can = prox_ecra = 0.0
+        t_energia = 0.0
+        t_circuito = -1.0
+        versao_ecra = -1
         while not self._parar and r.running():
             t_ini = time.perf_counter()
             antes = self.tempo()
