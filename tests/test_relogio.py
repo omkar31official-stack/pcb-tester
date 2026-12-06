@@ -212,3 +212,34 @@ def test_perfil_do_passo(capsys):
     out = capsys.readouterr().out
     assert "1000 passos de 1 ms; 1250 µs reais por passo" in out
     assert "1050 µs" in out and "100 µs" in out and "50 µs" in out and "20 µs" in out
+
+
+def test_circuito_so_se_resolve_quando_os_rails_mudam():
+    """No ciclo por passos, a energia corre a cada 0,25 s; com a fonte fixa e as mesmas
+    saídas as tensões dos rails não mudam e a solução DC não se refaz (dava o mesmo)."""
+    from pathlib import Path
+
+    from test_entradas import EX, _amb_pot, _RunnerFalso
+
+    from pcbsim.sim import Simulacao
+
+    _, amb = _amb_pot(EX / "blink" / "blink.pcb_sim")
+    sim = Simulacao(amb, Path("/nao/existe.bin"), qemu="/bin/true")
+
+    class R(_RunnerFalso):
+        passos, passo_s, t_virtual, em_reset, can, i2c, n = True, 0.001, 0.0, False, False, False, 0
+
+        def avancar(self):
+            self.n += 1
+            self.t_virtual = self.n * 1e-3
+            sim._parar = self.n >= 2000
+            return True
+
+    sim.runner = R()
+    sim._marcar_entradas()
+    chamadas = []
+    original = sim.passo_circuito
+    sim.passo_circuito = lambda: (chamadas.append(sim.tempo()), original())[1]
+    sim._ciclo()
+    assert sim.perfil["passos"] == 2000
+    assert 1 <= len(chamadas) <= 2  # o arranque (e a primeira energia), não um por cada 0,25 s
