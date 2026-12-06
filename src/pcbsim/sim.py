@@ -565,6 +565,7 @@ class Simulacao:
         self._ultima_sol = None  # última dc.Solucao (a resistência de Thévenin de cada entrada)
         # Tempo real (s) gasto em cada parte do ciclo por passos (`pcbsim simular --perfil`).
         self.perfil = {"qemu": 0.0, "modelos": 0.0, "cosim": 0.0, "passos": 0}
+        self._cache_tracao: dict | None = None
 
     def _criar_runner(self, familia: str):
         if self.ambiente.mcu is None:  # placa sem MCU: só o circuito, com o relógio do pcbsim
@@ -672,6 +673,8 @@ class Simulacao:
         versao_ecra = -1
         inicio_real = time.monotonic()
         pf = self.perfil
+        tem_tracao = any(isinstance(m, (TracaoModel, AdcIsoladoModel)) for m in self.models)
+        tem_can = any(isinstance(m, CanModel) for m in self.models)
         while not self._parar and r.running():
             t_ini = time.perf_counter()
             antes = self.tempo()
@@ -695,9 +698,9 @@ class Simulacao:
             t_cosim = 0.0
             try:
                 self._aplicar_pendentes(agora)
-                if any(isinstance(m, (TracaoModel, AdcIsoladoModel)) for m in self.models):
+                if tem_tracao:
                     self._passo_tracao(agora - antes)
-                if r.can and agora >= prox_can and any(isinstance(m, CanModel) for m in self.models):
+                if r.can and agora >= prox_can and tem_can:
                     prox_can = agora + 0.1
                     self._ler_can()
                 if r.i2c and agora >= prox_ecra:
@@ -705,9 +708,15 @@ class Simulacao:
                     versao_ecra = self._ler_ecra(versao_ecra)
                 if agora - t_energia >= 0.25:
                     if getattr(self.ambiente, "energia", None) is not None and self.ambiente.energia.fontes:
+                        antes_v = dict(self.energia.tensoes) if self.energia is not None else None
                         self.passo_energia(agora - t_energia)
+                        # Com as tensões dos rails iguais (fonte fixa, as mesmas saídas), a solução
+                        # DC dava o mesmo: só se resolve outra vez se mudaram (ou já estava sujo).
+                        if self.energia is None or dict(self.energia.tensoes) != antes_v:
+                            self._circuito_sujo = True
+                    else:
+                        self._circuito_sujo = True
                     t_energia = agora
-                    self._circuito_sujo = True
                 # Saídas a mudar: o circuito resolve-se no máximo a cada CIRCUITO_MIN_S (cada
                 # solução DC custa milissegundos); uma entrada mudada (_entrada) resolve-se já.
                 if self._circuito_sujo and agora - t_circuito >= CIRCUITO_MIN_S - 1e-9:
@@ -792,18 +801,16 @@ class Simulacao:
     def _passo_tracao(self, dt: float, aplicar: bool = True) -> None:
         """Um passo do sistema de tração: bobinas pelas saídas low-side e pelo SDC, contactos
         auxiliares para as entradas da placa e tensões para o ADC isolado."""
-        t = next((m for m in self.models if isinstance(m, TracaoModel)), None)
-        adc = next((m for m in self.models if isinstance(m, AdcIsoladoModel)), None)
+        c = self._modelos_tracao()
+        t, adc = c["tracao"], c["adc"]
         if t is not None:
             s = t.sistema
-            saidas = {m.p.conector: m.ativo for m in self.models if isinstance(m, OutputModel) and m.p.conector}
-            sdc_con = t.p.detalhes.get("sdc")
-            sdc = next((m for m in self.models if isinstance(m, InputModel) and m.p.conector == sdc_con), None)
+            saidas = {m.p.conector: m.ativo for m in c["saidas"]}
+            sdc = c["sdc"]
             sdc_v = sdc.tensao if sdc is not None and sdc.analogico else (12.0 if sdc is None or sdc.ativo else 0.0)
             s.passo(dt, saidas, sdc_v)
             if aplicar:
-                for nome, r in s.reles.items():
-                    aux = next((m for m in self.models if isinstance(m, InputModel) and m.p.conector == r.aux), None)
+                for nome, aux in c["aux"].items():
                     if aux is not None and aux.ativo != s.aux(nome):
                         self.entrada(aux.p.ref, s.aux(nome))
             novo = t.estado()
@@ -827,6 +834,26 @@ class Simulacao:
             if aplicar and any(abs(v - adc._mostradas.get(k, -1e9)) >= 5.0 for k, v in adc.tensoes.items()):
                 adc._mostradas = dict(adc.tensoes)  # o painel só muda de 5 em 5 V
                 self._emit("periferico", adc.card())
+
+    def _modelos_tracao(self) -> dict:
+        """Os modelos que o `_passo_tracao` usa, procurados uma vez (corre em cada passo de 1 ms;
+        procurá-los de cada vez na lista custava dezenas de µs por passo)."""
+        c = self._cache_tracao
+        if c is not None and c["n"] == len(self.models):
+            return c
+        t = next((m for m in self.models if isinstance(m, TracaoModel)), None)
+        entradas = [m for m in self.models if isinstance(m, InputModel)]
+        sdc_con = t.p.detalhes.get("sdc") if t is not None else None
+        c = self._cache_tracao = {
+            "n": len(self.models),
+            "tracao": t,
+            "adc": next((m for m in self.models if isinstance(m, AdcIsoladoModel)), None),
+            "saidas": [m for m in self.models if isinstance(m, OutputModel) and m.p.conector],
+            "sdc": next((m for m in entradas if m.p.conector == sdc_con), None),
+            "aux": {nome: next((m for m in entradas if m.p.conector == r.aux), None)
+                    for nome, r in (t.sistema.reles.items() if t is not None else ())},
+        }
+        return c
 
     def _ver_tracao(self) -> None:
         antes = time.monotonic()
