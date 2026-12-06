@@ -55,7 +55,7 @@ Passos:
    ~/Documents/pcbsim-placas/<id>/), depois `escrever_pcb_sim` com o ficheiro completo
    no mesmo caminho. Nunca escrevas na pasta do KiCad nem na do firmware: são do
    utilizador e só se leem.
-7. Lê a validação: corrige todos os erros e trata cada "ponto a rever" (corrige-o ou
+7. Lê a validação: o `escrever_pcb_sim` não grava um ficheiro com erros; corrige todos os erros e trata cada "ponto a rever" (corrige-o ou
    diz ao utilizador porque fica assim).
 
 Regras:
@@ -97,6 +97,21 @@ def _projeto(alvo: Path):
         return carregar_projeto(alvo)
     except SystemExit as e:  # carregar_projeto fala com o terminal
         raise ErroFerramenta(str(e.code))
+
+
+def _fora_das_origens(destino: Path, *origens) -> None:
+    """Recusa escrever dentro da pasta do KiCad ou da do firmware: são do utilizador e só se leem."""
+    from . import espaco
+
+    for o in origens:
+        if o is None:
+            continue
+        o = Path(o)
+        o = o.parent if o.is_file() else o
+        if espaco._dentro(destino, o):
+            raise ErroFerramenta(
+                f"não escrevo em {destino}: fica dentro de {o}, a pasta do KiCad ou do firmware, que o pcbsim só lê. "
+                f"Escreve no espaço de trabalho ({espaco.raiz()}/<id>/) ou noutra pasta fora dessas.")
 
 
 def _ambiente(cfg, sch, pcb, usar_cobre):
@@ -376,6 +391,7 @@ def t_criar_pcb_sim(a: dict) -> str:
         destino = destino / f"{nome or pasta.name}{projeto_sim.EXTENSAO}"
     if not destino.parent.is_dir():
         raise ErroFerramenta(f"a pasta {destino.parent} não existe")
+    _fora_das_origens(destino, pasta, sch.parent, pcb.parent if pcb else None, fw)
     cfg = projeto_sim.novo(destino.parent, sch, pcb, fw, nome or destino.stem)
     cfg.caminho = destino
     if destino.exists() and not a.get("substituir"):
@@ -437,12 +453,16 @@ def t_escrever_pcb_sim(a: dict) -> str:
     texto, erros = _resumo(cfg, sch, pcb, cfg.firmware_path, cfg.ligacoes == "cobre")
     if a.get("apenas_validar"):
         return "Não escrevi nada (apenas_validar).\n\n" + texto
+    _fora_das_origens(destino, sch.parent, pcb.parent if pcb else None, cfg.firmware_path)
     if destino.exists() and not a.get("substituir", True):
         raise ErroFerramenta(f"{destino} já existe e substituir=false")
+    if erros and not a.get("forcar"):
+        raise ErroFerramenta(f"não escrevi {destino}: tem {erros} erro(s). Corrige-os e volta a escrever (ou passa "
+                             f"forcar = true para o gravar mesmo assim e dizer ao utilizador o que ficou por corrigir).\n\n{texto}")
     tmp = destino.with_name(destino.name + ".tmp")
     tmp.write_text(conteudo if conteudo.endswith("\n") else conteudo + "\n", encoding="utf-8")
     os.replace(tmp, destino)
-    aviso = "" if not erros else "\nAtenção: ficou escrito, mas tem erros; corrige-os e volta a escrever."
+    aviso = "" if not erros else "\nAtenção: ficou escrito com erros (forcar = true); corrige-os e volta a escrever."
     return f"Escrito {destino}.{aviso}\n\n{texto}"
 
 
@@ -586,6 +606,7 @@ def t_associar_modelo3d(a: dict) -> str:
         if not (cfg.caminho and cfg.caminho.exists()):
             raise ErroFerramenta("a biblioteca do projeto fica ao lado do .pcb_sim, e este projeto ainda não o tem (criar_pcb_sim)")
         pasta = cfg.pasta
+        _fora_das_origens(modelos3d.dir_projeto(pasta), sch.parent, cfg.firmware_path)
     try:
         assoc = modelos3d.importar(
             a.get("ficheiro") or "", footprint=footprint, mpn=a.get("mpn") or "", ref=ref, pasta_projeto=pasta,
@@ -868,10 +889,12 @@ FERRAMENTAS = {
     "escrever_pcb_sim": (
         t_escrever_pcb_sim,
         "Valida e escreve um .pcb_sim completo. Os caminhos dentro do ficheiro são relativos à pasta dele. "
-        "Devolve o ambiente que dá; se tiver erros, corrige e volta a escrever.",
+        "Devolve o ambiente que dá. Com erros não escreve (corrige e volta a escrever). Nunca escreve dentro da pasta "
+        "do KiCad nem na do firmware.",
         {"caminho": _P("Onde escrever (tem de acabar em .pcb_sim)"), "conteudo": _P("O ficheiro completo, em TOML"),
          "apenas_validar": {"type": "boolean", "description": "Só valida, não escreve"},
-         "substituir": {"type": "boolean", "description": "Reescreve se já existir (por omissão, sim)"}},
+         "substituir": {"type": "boolean", "description": "Reescreve se já existir (por omissão, sim)"},
+         "forcar": {"type": "boolean", "description": "Grava mesmo com erros (por omissão, não: com erros não escreve)"}},
         ["caminho", "conteudo"],
     ),
 }

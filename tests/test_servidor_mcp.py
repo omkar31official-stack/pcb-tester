@@ -32,6 +32,17 @@ def pot(tmp_path) -> Path:
     return d
 
 
+def _toml_ao_lado(pot) -> tuple[str, Path]:
+    """O .pcb_sim do exemplo numa pasta ao lado da do KiCad (que o MCP só lê)."""
+    toml = (EX / "potenciometro" / "potenciometro.pcb_sim").read_text(encoding="utf-8")
+    for k in ("potenciometro.kicad_sch", "potenciometro.kicad_pcb"):
+        toml = toml.replace(f'"{k}"', f'"../{pot.name}/{k}"')
+    toml = toml.replace('pasta = "firmware"', f'pasta = "../{pot.name}/firmware"')
+    sim = pot.parent / "sim"
+    sim.mkdir(exist_ok=True)
+    return toml, sim
+
+
 def test_protocolo():
     r = _conversa(
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}}},
@@ -85,18 +96,40 @@ def test_pinos_firmware_e_pontos_a_rever(pot):
 
 
 def test_escrever_valida_e_le(pot):
-    toml = (EX / "potenciometro" / "potenciometro.pcb_sim").read_text(encoding="utf-8")
-    destino = pot / "meu.pcb_sim"
+    toml, sim = _toml_ao_lado(pot)
+    destino = sim / "meu.pcb_sim"
     erro, t = _chamar("escrever_pcb_sim", caminho=str(destino), conteudo=toml, apenas_validar=True)
     assert not erro and not destino.exists() and "sem erros" in t
     erro, t = _chamar("escrever_pcb_sim", caminho=str(destino), conteudo=toml)
     assert not erro and destino.read_text(encoding="utf-8") == toml and "sinal analógico no GPIO34" in t
     erro, t = _chamar("ler_pcb_sim", caminho=str(destino))
     assert not erro and "tensao_max_v = 3.3" in t
-    # Um analógico num pino sem ADC fica escrito, mas com o erro à vista.
+    # Um analógico num pino sem ADC: com erros não escreve, a não ser com forcar.
     mau = toml.replace('conector = "J3.1"', 'conector = "J3.1"\ngpio = 5', 1)
     erro, t = _chamar("escrever_pcb_sim", caminho=str(destino), conteudo=mau)
-    assert not erro and "não tem ADC" in t and "erro(s)" in t
+    assert erro and "não escrevi" in t and "não tem ADC" in t and destino.read_text(encoding="utf-8") == toml
+    erro, t = _chamar("escrever_pcb_sim", caminho=str(destino), conteudo=mau, forcar=True)
+    assert not erro and "ficou escrito com erros" in t and destino.read_text(encoding="utf-8") == mau
+
+
+def test_nunca_escreve_nas_pastas_de_origem(pot):
+    """A pasta do KiCad e a do firmware só se leem, diga a IA o que disser."""
+    toml = (EX / "potenciometro" / "potenciometro.pcb_sim").read_text(encoding="utf-8")
+    for alvo in (pot / "meu.pcb_sim", pot / "firmware" / "meu.pcb_sim"):
+        erro, t = _chamar("escrever_pcb_sim", caminho=str(alvo), conteudo=toml.replace('"potenciometro.', '"../potenciometro.') if alvo.parent.name == "firmware" else toml)
+        assert erro and "só lê" in t and not alvo.exists(), t
+    # Só validar não escreve nada, por isso pode apontar para lá.
+    assert not _chamar("escrever_pcb_sim", caminho=str(pot / "meu.pcb_sim"), conteudo=toml, apenas_validar=True)[0]
+    erro, t = _chamar("criar_pcb_sim", projeto=str(pot), destino=str(pot))
+    assert erro and "só lê" in t and not list(pot.glob("*.pcb_sim"))
+    erro, t = _chamar("criar_pcb_sim", projeto=str(pot), destino=str(pot / "firmware" / "x.pcb_sim"))
+    assert erro and "só lê" in t
+    # A biblioteca de modelos do projeto fica ao lado do .pcb_sim: não se esse estiver na pasta do KiCad.
+    (pot / "potenciometro.pcb_sim").write_text(toml, encoding="utf-8")  # um .pcb_sim antigo, ao lado do esquemático
+    step = pot.parent / "m.step"
+    step.write_text("ISO-10303-21;\nEND-ISO-10303-21;\n", encoding="utf-8")
+    erro, t = _chamar("associar_modelo3d", ficheiro=str(step), projeto=str(pot), ref="R1")
+    assert erro and "só lê" in t and not (pot / "pcbsim-biblioteca").exists()
 
 
 def test_escrever_recusa(pot):

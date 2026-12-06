@@ -357,7 +357,9 @@ descrever), `formato`, `listar_perifericos` (o catálogo de periféricos),
 `guardar_ficha` (guarda na biblioteca uma ficha `[[peca]]` ou `[[termico]]` escrita
 pela IA, para servir nas próximas placas),
 `criar_pcb_sim`, `ler_pcb_sim`, `validar_pcb_sim` e `escrever_pcb_sim` (valida
-antes de escrever e devolve os erros para a IA corrigir).
+antes de escrever e devolve os erros para a IA corrigir; com erros não grava, a não
+ser com `forcar = true`). Nenhuma ferramenta escreve dentro da pasta do KiCad nem na
+do firmware: o `.pcb_sim` e a biblioteca do projeto ficam no espaço de trabalho.
 
 ```sh
 pcbsim mcp --instalar        # acrescenta-o ao Claude Desktop (guarda uma cópia da configuração)

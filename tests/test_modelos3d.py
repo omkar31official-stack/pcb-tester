@@ -387,8 +387,15 @@ def test_mcp_modelos3d(tmp_path):
     assert erro and "substituir = true" in t
     erro, t = chamar("associar_modelo3d", ficheiro=str(step), ref="U2")
     assert erro and "indica o projeto" in t
+    # O .pcb_sim do exemplo está na pasta do KiCad: a biblioteca do projeto não se escreve lá.
     erro, t = chamar("associar_modelo3d", ficheiro=str(step), projeto=str(d), ref="U2", biblioteca="projeto")
+    assert erro and "só lê" in t and not modelos3d.dir_projeto(d).exists()
+    (d / "reles-4-canais.pcb_sim").unlink()
+    erro, t = chamar("criar_pcb_sim", projeto=str(d))  # no espaço de trabalho
+    assert not erro, t
+    sim = t.split("Criado ", 1)[1].split(" (", 1)[0]
+    erro, t = chamar("associar_modelo3d", ficheiro=str(step), projeto=sim, ref="U2", biblioteca="projeto")
     assert not erro and "Neste projeto usam-no: U2" in t
-    erro, t = chamar("modelos3d_em_falta", projeto=str(d))
+    erro, t = chamar("modelos3d_em_falta", projeto=sim)
     dados = json.loads(t.split("Dados (JSON):\n", 1)[1])
     assert {"J1", "J2", "J3", "J4", "U2"} <= {i["ref"] for i in dados["associados"]}
