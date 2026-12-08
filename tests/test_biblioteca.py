@@ -6,6 +6,7 @@ import pytest
 
 from pcbsim import biblioteca as B
 from pcbsim import board, eletrico, kicad
+from pcbsim.netlist import Component, Pin
 
 EX = Path(__file__).resolve().parent.parent / "examples"
 RELES = EX / "reles-4-canais" / "reles-4-canais.kicad_sch"
@@ -32,6 +33,23 @@ def test_reconhece_todas_as_pecas_dos_exemplos():
     assert r.pino("coletor").number == "4" and r.pino("anodo").number == "1"
     q1 = bib.identificar(nl.components["Q1"]).unidades()
     assert [u["b"].name for u in q1] == ["B1", "B2"]
+
+
+def test_reconhece_l7805_com_ficha_propria():
+    bib = B.default()
+    comp = Component(
+        "U9",
+        "L7805",
+        "Regulator_Linear:L7805",
+        "Package_TO_SOT_THT:TO-220-3_Vertical",
+        pins={"1": Pin("1", "IN"), "2": Pin("2", "GND"), "3": Pin("3", "OUT")},
+    )
+    r = bib.identificar(comp)
+    assert r is not None and r.peca.id == "L7805"
+    assert r.tipo == "regulador"
+    assert r.pino("entrada").number == "1"
+    assert r.peca.eletrico["i_max_a"] == 1.5
+    assert r.limite("v_max_entrada_v") == 35.0
 
 
 def test_biblioteca_do_projeto_ganha(tmp_path):

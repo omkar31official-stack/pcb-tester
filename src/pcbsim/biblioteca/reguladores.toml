@@ -46,3 +46,14 @@ reconhecer.valor = ["TPS6293[3-8]"]
 pinos = { entrada = ["VIN"], saida = ["SW"], massa = ["GND"] }
 # Entrada máx.: TPS62933 32 V (TI SLUSEA4, 8.1; recomendado 3,8-30 V em 8.3).
 eletrico = { vout_v = 3.3, dropout_v = 0.5, dropout_min_v = 0.1, i_max_a = 3.0, iq_a = 0.000012, eficiencia = 0.88, v_max_entrada_v = { "TPS62933" = 32.0 } }
+
+[[peca]]
+id = "L7805"
+tipo = "regulador"
+descricao = "Regulador linear 5 V / 1,5 A (série 78xx)"
+prioridade = 120
+reconhecer.valor = ["L7805", "LM7805", "MC7805"]
+pinos = { entrada = ["VI", "VIN", "IN", "1"], saida = ["VO", "VOUT", "OUT", "3"], massa = ["GND", "2"] }
+# Entrada máx.: 35 V para o L7805 (ST L78, DocID2143 Rev 34, "Absolute maximum ratings").
+# Queda 2 V típ. a 1 A e i_max 1,5 A (tabela 4, características elétricas); iq 5 mA típ.
+eletrico = { vout_v = 5.0, dropout_v = 2.0, dropout_min_v = 1.1, i_max_a = 1.5, iq_a = 0.005, v_max_entrada_v = { "L7805" = 35.0, "LM7805" = 35.0 } }
